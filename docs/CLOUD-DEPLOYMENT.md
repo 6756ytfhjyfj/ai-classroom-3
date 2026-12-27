@@ -22,6 +22,10 @@ Gemini 当前部署设置 `GEMINI_API_MODE=interactions`，使用官方 SDK 的 
 
 官方接口说明：https://ai.google.dev/gemini-api/docs/interactions 。
 
+模型列表直接读取官方 `/models`，禁用缓存、请求 `pageSize=1000` 并继续读取 `nextPageToken`，不会使用 SDK 内置枚举替代目录。后台“读取模型列表”优先使用当前输入的新密钥及地址查询，不会隐式保存。填入新密钥后“验证密钥并保存”先验证认证和所选模型访问，失败保留旧配置；更新有版本冲突保护及审计。仅认证检查不代表生成已成功。
+
+可设置 `GEMINI_THINKING_LEVEL=low` 优先缩短交互等待；不设置时使用 Google 模型默认思考强度，复杂推理任务可改为 medium/high。只对只读元数据 GET 的瞬时网络问题或短暂 5xx/429 做至多一次重试；不自动重发生成和工具调用。已有基础数据时冷启动只读两张定义表，避免逐条重复 upsert。
+
 发布真实 Windows 安装包后，设置 INSTALLER_DOWNLOAD_URL、INSTALLER_SHA256、INSTALLER_SIZE（字节）。未设置有效下载信息时页面不提供假下载。主项目保留旧地址 https://ai-classroom-3-sand.vercel.app 作为同一个下载站的兼容入口。
 
 ## 独立管理站

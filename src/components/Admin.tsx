@@ -28,6 +28,7 @@ interface Config {
   timeoutMs: number;
   hasKey: boolean;
   apiMode?: string;
+  updatedAt: string;
 }
 interface UserRow {
   id: string;
@@ -154,7 +155,7 @@ export function Admin({
         <ShieldCheck size={40} />
         <h1>需要管理员权限</h1>
         <p>此账号没有访问管理控制台的权限。</p>
-        <a className="primary" href="https://ai-classroom-3-sand.vercel.app">
+        <a className="primary" href="https://onclasstime.vercel.app">
           返回学习空间
         </a>
       </main>
@@ -189,7 +190,7 @@ export function Admin({
           </button>
         ))}
         <div className="admin-nav-bottom">
-          <a href="/">
+          <a href="https://onclasstime.vercel.app">
             <ArrowLeft size={15} />
             下载客户端
           </a>
@@ -233,12 +234,14 @@ export function Admin({
             <div className="segmented provider-tabs">
               <button
                 className={which === "gemini" ? "selected" : ""}
+                disabled={busy}
                 onClick={() => setWhich("gemini")}
               >
                 Google Gemini
               </button>
               <button
                 className={which === "deepseek" ? "selected" : ""}
+                disabled={busy}
                 onClick={() => setWhich("deepseek")}
               >
                 DeepSeek
@@ -258,6 +261,12 @@ export function Admin({
               onSubmit={(e) => {
                 e.preventDefault();
                 void task(async () => {
+                  const keyChanged = !!key.trim();
+                  setTestProgress(
+                    keyChanged
+                      ? "正在验证新密钥，验证通过后才替换原密钥…"
+                      : "正在保存配置…",
+                  );
                   await api("/admin/providers/" + which, {
                     method: "PUT",
                     body: json({
@@ -268,10 +277,16 @@ export function Admin({
                       vision,
                       subjects: mapping,
                       timeoutMs: timeout,
+                      expectedUpdatedAt: configs.find((c) => c.id === which)
+                        ?.updatedAt,
                     }),
                   });
                   await refresh();
-                  setNotice("配置已加密保存，请执行真实连接测试。");
+                  setNotice(
+                    keyChanged
+                      ? "新密钥认证检查通过，已加密替换。请执行真实连接测试确认生成能力。"
+                      : "配置已保存，原密钥保持不变。",
+                  );
                 });
               }}
             >
@@ -280,8 +295,12 @@ export function Admin({
                 <input
                   type="password"
                   autoComplete="off"
+                  disabled={busy}
                   value={key}
-                  onChange={(e) => setKey(e.target.value)}
+                  onChange={(e) => {
+                    setKey(e.target.value);
+                    setModels([]);
+                  }}
                   placeholder={
                     configs.some((c) => c.id === which)
                       ? "•••••••• 已加密保存；留空保留当前密钥"
@@ -289,13 +308,28 @@ export function Admin({
                   }
                 />
               </label>
+              <p className="muted">
+                填写新密钥后点击“验证密钥并保存”；验证失败会保留原配置。留空时不更换密钥。
+              </p>
+              {configs.find((c) => c.id === which)?.updatedAt && (
+                <p className="muted">
+                  配置更新时间：
+                  {new Date(
+                    configs.find((c) => c.id === which)!.updatedAt,
+                  ).toLocaleString()}
+                </p>
+              )}
               <div className="form-two">
                 <label>
                   API Base URL
                   <input
                     type="url"
+                    disabled={busy}
                     value={baseUrl}
-                    onChange={(e) => setBaseUrl(e.target.value)}
+                    onChange={(e) => {
+                      setBaseUrl(e.target.value);
+                      setModels([]);
+                    }}
                     required
                   />
                 </label>
@@ -324,6 +358,22 @@ export function Admin({
                     <option key={m} value={m} />
                   ))}
                 </datalist>
+                {models.length > 0 && (
+                  <select
+                    aria-label="从实时模型列表选择"
+                    value=""
+                    onChange={(e) => setModel(e.target.value)}
+                  >
+                    <option value="" disabled>
+                      从 {models.length} 个实时模型中选择
+                    </option>
+                    {models.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                )}
               </label>
               <div className="form-row">
                 <label className="check">
@@ -371,10 +421,18 @@ export function Admin({
                     void task(async () => {
                       const r = await api<{ models: string[] }>(
                         "/admin/providers/" + which + "/models",
+                        {
+                          method: "POST",
+                          cache: "no-store",
+                          body: json({
+                            baseUrl,
+                            ...(key.trim() ? { key: key.trim() } : {}),
+                          }),
+                        },
                       );
                       setModels(r.models);
                       setNotice(
-                        `读取到 ${r.models.length} 个模型，可在模型标识输入框选择。`,
+                        `已实时读取 ${r.models.length} 个模型（${new Date().toLocaleTimeString()}），可在下拉框选择。${key.trim() ? "使用当前输入的新密钥查询，尚未保存。" : "使用已保存的密钥查询。"}`,
                       );
                     })
                   }
@@ -402,7 +460,7 @@ export function Admin({
                 </button>
                 <button className="primary" disabled={busy}>
                   <Check size={15} />
-                  保存配置
+                  {key.trim() ? "验证密钥并保存" : "保存配置"}
                 </button>
               </div>
             </form>

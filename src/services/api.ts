@@ -64,6 +64,7 @@ export async function readSSE<T = StreamEvent>(
     while (true) {
       const { done, value } = await reader.read();
       buffer += decoder.decode(value, { stream: !done });
+      buffer = buffer.replace(/\r\n/g, "\n");
       let index;
       while ((index = buffer.indexOf("\n\n")) >= 0) {
         const part = buffer.slice(0, index);

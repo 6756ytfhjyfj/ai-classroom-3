@@ -11,6 +11,7 @@ import { createDeepSeek } from "@ai-sdk/deepseek";
 import type { AIProviderConfig } from "@prisma/client";
 import { db } from "./db.js";
 import { AppError, decrypt, validateProviderUrl } from "./security.js";
+import { fetchProviderMetadata } from "./provider-http.js";
 
 export interface GenerationInput {
   system: string;
@@ -30,8 +31,16 @@ export class AIProvider {
   private get providerOptions() {
     // Keep classroom history in our database; do not enable Google's
     // default server-side interaction retention.
+    const level = process.env.GEMINI_THINKING_LEVEL;
     return this.apiMode === "interactions"
-      ? { google: { store: false } }
+      ? {
+          google: {
+            store: false,
+            ...(["low", "medium", "high"].includes(level ?? "")
+              ? { thinkingLevel: level }
+              : {}),
+          },
+        }
       : undefined;
   }
   private get key() {
@@ -101,28 +110,67 @@ export class AIProvider {
     this.controllers.clear();
   }
   async listModels() {
-    const url = validateProviderUrl(this.config.baseUrl) + "/models";
+    const base = validateProviderUrl(this.config.baseUrl) + "/models";
     const headers: Record<string, string> =
       this.config.id === "gemini"
         ? { "x-goog-api-key": this.key }
         : { Authorization: `Bearer ${this.key}` };
-    const res = await fetch(url, {
-      headers,
-      signal: AbortSignal.timeout(15000),
-      redirect: "error",
-    });
-    if (!res.ok)
+    const models = new Set<string>();
+    const tokens = new Set<string>();
+    const signal = AbortSignal.timeout(15000);
+    let next = "";
+    for (let page = 0; page < 100; page++) {
+      const url = new URL(base);
+      if (this.config.id === "gemini") {
+        url.searchParams.set("pageSize", "1000");
+        if (next) url.searchParams.set("pageToken", next);
+      }
+      const res = await fetchProviderMetadata(url.toString(), headers, signal);
+      if (!res.ok)
+        throw providerError({
+          statusCode: res.status,
+          responseBody: await res.text(),
+        });
+      const data = (await res.json()) as {
+        models?: { name: string }[];
+        data?: { id: string }[];
+        nextPageToken?: string;
+      };
+      for (const id of this.config.id === "gemini"
+        ? (data.models ?? []).map((m) => m.name.replace(/^models\//, ""))
+        : (data.data ?? []).map((m) => m.id))
+        models.add(id);
+      next = this.config.id === "gemini" ? (data.nextPageToken ?? "") : "";
+      if (!next)
+        return [...models].sort((a, b) =>
+          b.localeCompare(a, "en", { numeric: true }),
+        );
+      if (tokens.has(next)) break;
+      tokens.add(next);
+    }
+    throw new AppError(
+      502,
+      "MODEL_CATALOG_INCOMPLETE",
+      "模型目录分页异常，请重试；未返回可能过期或不完整的列表",
+    );
+  }
+  async verifyAccess(signal?: AbortSignal) {
+    const base = validateProviderUrl(this.config.baseUrl);
+    const url =
+      this.config.id === "gemini"
+        ? base + "/models/" + this.config.model.replace(/^models\//, "")
+        : base + "/models";
+    const headers: Record<string, string> =
+      this.config.id === "gemini"
+        ? { "x-goog-api-key": this.key }
+        : { Authorization: `Bearer ${this.key}` };
+    const response = await fetchProviderMetadata(url, headers, signal);
+    if (!response.ok)
       throw providerError({
-        statusCode: res.status,
-        responseBody: await res.text(),
+        statusCode: response.status,
+        responseBody: await response.text(),
       });
-    const data = (await res.json()) as {
-      models?: { name: string }[];
-      data?: { id: string }[];
-    };
-    return this.config.id === "gemini"
-      ? (data.models ?? []).map((m) => m.name.replace(/^models\//, ""))
-      : (data.data ?? []).map((m) => m.id);
+    await response.body?.cancel();
   }
   async testConnection(
     signal?: AbortSignal,
@@ -131,24 +179,7 @@ export class AIProvider {
     const started = performance.now();
     if (this.config.id === "gemini") {
       progress?.("正在验证 Google 认证与模型是否可访问…");
-      const url =
-        validateProviderUrl(this.config.baseUrl) +
-        "/models/" +
-        this.config.model.replace(/^models\//, "");
-      const response = await fetch(url, {
-        headers: { "x-goog-api-key": this.key },
-        signal: AbortSignal.any([
-          AbortSignal.timeout(15000),
-          ...(signal ? [signal] : []),
-        ]),
-        redirect: "error",
-      });
-      if (!response.ok)
-        throw providerError({
-          statusCode: response.status,
-          responseBody: await response.text(),
-        });
-      await response.body?.cancel();
+      await this.verifyAccess(signal);
     }
     progress?.(
       this.config.id === "gemini"

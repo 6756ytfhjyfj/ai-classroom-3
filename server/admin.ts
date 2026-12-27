@@ -57,12 +57,24 @@ export async function adminRoutes(app: FastifyInstance) {
           subjects: z.array(z.union([subjectId, z.literal("*")])),
           vision: z.boolean().default(false),
           timeoutMs: z.number().int().min(5000).max(180000).default(60000),
+          expectedUpdatedAt: z.iso.datetime().optional(),
         })
         .parse(req.body);
     const baseUrl = validateProviderUrl(p.baseUrl),
       old = await db.aIProviderConfig.findUnique({ where: { id } });
     if (!p.key && !old)
       throw new AppError(400, "KEY_REQUIRED", "首次配置必须输入密钥");
+    const conflict = () =>
+      new AppError(
+        409,
+        "PROVIDER_CONFIG_CHANGED",
+        "配置已被其他操作更新，请刷新后重新保存",
+      );
+    if (
+      p.expectedUpdatedAt &&
+      old?.updatedAt.toISOString() !== p.expectedUpdatedAt
+    )
+      throw conflict();
     const data = {
       baseUrl,
       model: p.model,
@@ -72,16 +84,49 @@ export async function adminRoutes(app: FastifyInstance) {
       timeoutMs: p.timeoutMs,
       ...(p.key ? { encryptedKey: encrypt(p.key) } : {}),
     };
-    await db.aIProviderConfig.upsert({
-      where: { id },
-      create: { id, encryptedKey: p.key ? encrypt(p.key) : "", ...data },
-      update: data,
+    if (p.key) {
+      try {
+        await new AIProvider({
+          id,
+          updatedAt: new Date(),
+          encryptedKey: "",
+          ...data,
+        }).verifyAccess();
+      } catch (e) {
+        const error = providerError(e);
+        await audit(req.account.id, "PROVIDER_KEY_REJECTED", id, {
+          code: error.code,
+        });
+        throw error;
+      }
+    }
+    await db.$transaction(async (tx) => {
+      if (old) {
+        const changed = await tx.aIProviderConfig.updateMany({
+          where: { id, updatedAt: old.updatedAt },
+          data,
+        });
+        if (!changed.count) throw conflict();
+      } else {
+        await tx.aIProviderConfig.create({
+          data: { id, encryptedKey: "", ...data },
+        });
+      }
+      await tx.administratorAuditLog.create({
+        data: {
+          actorId: req.account.id,
+          action: "PROVIDER_CONFIGURE",
+          targetId: id,
+          detail: JSON.stringify({
+            model: p.model,
+            baseUrl,
+            keyChanged: !!p.key,
+            accessVerified: !!p.key,
+          }),
+        },
+      });
     });
-    await audit(req.account.id, "PROVIDER_CONFIGURE", id, {
-      model: p.model,
-      baseUrl,
-    });
-    return { ok: true };
+    return { ok: true, accessVerified: !!p.key };
   });
   app.post("/api/admin/providers/:id/test", async (req) => {
     const { id } = req.params as { id: string };
@@ -147,13 +192,59 @@ export async function adminRoutes(app: FastifyInstance) {
       if (!reply.raw.destroyed) reply.raw.end();
     }
   });
-  app.get("/api/admin/providers/:id/models", async (req) => {
+  app.get("/api/admin/providers/:id/models", async (req, reply) => {
+    reply.header("Cache-Control", "no-store");
     const c = await db.aIProviderConfig.findUnique({
       where: { id: (req.params as { id: string }).id },
     });
     if (!c) throw new AppError(404, "NOT_CONFIGURED", "请先保存密钥与模型配置");
     try {
       return { models: await new AIProvider(c).listModels() };
+    } catch (e) {
+      throw providerError(e);
+    }
+  });
+  app.post("/api/admin/providers/:id/models", async (req, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const id = z
+      .enum(["deepseek", "gemini"])
+      .parse((req.params as { id: string }).id);
+    const input = z
+      .object({
+        baseUrl: z.url(),
+        key: z
+          .string()
+          .trim()
+          .min(1)
+          .max(8192)
+          .regex(/^[^\s\x00-\x1f]+$/)
+          .optional(),
+      })
+      .parse(req.body);
+    const existing = await db.aIProviderConfig.findUnique({ where: { id } });
+    if (!input.key && !existing)
+      throw new AppError(
+        400,
+        "KEY_REQUIRED",
+        "请先填写密钥，再读取实时模型列表",
+      );
+    const candidate = {
+      id,
+      model: "",
+      enabled: true,
+      subjectMap: "[]",
+      vision: false,
+      timeoutMs: 15000,
+      updatedAt: new Date(),
+      ...existing,
+      baseUrl: validateProviderUrl(input.baseUrl),
+      encryptedKey: input.key ? encrypt(input.key) : existing!.encryptedKey,
+    };
+    try {
+      return {
+        models: await new AIProvider(candidate).listModels(),
+        fetchedAt: new Date().toISOString(),
+      };
     } catch (e) {
       throw providerError(e);
     }

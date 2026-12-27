@@ -3,7 +3,15 @@ import { subjects } from "../shared/protocol.js";
 import { skillRegistry } from "../shared/skills.js";
 export const db = new PrismaClient();
 export async function seed() {
-  for (const s of subjects)
+  // Warm deployments already contain these definitions. Read once per table
+  // instead of issuing an upsert for every subject and skill on each cold start.
+  const [existingSubjects, existingSkills] = await Promise.all([
+    db.subject.findMany({ select: { id: true } }),
+    db.skillDefinition.findMany({ select: { id: true } }),
+  ]);
+  const subjectIds = new Set(existingSubjects.map((s) => s.id));
+  const skillIds = new Set(existingSkills.map((s) => s.id));
+  for (const s of subjects.filter((s) => !subjectIds.has(s.id)))
     await db.subject.upsert({
       where: { id: s.id },
       create: {
@@ -13,7 +21,7 @@ export async function seed() {
       },
       update: {},
     });
-  for (const s of skillRegistry)
+  for (const s of skillRegistry.filter((s) => !skillIds.has(s.id)))
     await db.skillDefinition.upsert({
       where: { id: s.id },
       create: { id: s.id },

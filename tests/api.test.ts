@@ -14,7 +14,7 @@ describe("连接测试错误协议（不替代真实模型验收）", () => {
   });
   it("SSE 心跳和分片解析保留上游繁忙错误", async () => {
     const text =
-      ': heartbeat\n\ndata: {"type":"progress","message":"正在验证认证"}\n\ndata: {"type":"error","code":"PROVIDER_UNAVAILABLE","message":"模型服务当前繁忙"}\n\n';
+      ': heartbeat\r\n\r\ndata: {"type":"progress","message":"正在验证认证"}\r\n\r\ndata: {"type":"error","code":"PROVIDER_UNAVAILABLE","message":"模型服务当前繁忙"}\r\n\r\n';
     const bytes = new TextEncoder().encode(text);
     const body = new ReadableStream({
       start(c) {

@@ -96,7 +96,10 @@ describe('用户名密码与真实学习数据集成',()=>{
   const initialized=await call('POST','/api/setup/admin',{username:'admin-test',password:'admin-password-123',bootstrapToken:process.env.CLASSROOM_BOOTSTRAP_TOKEN},'');expect(initialized.statusCode).toBe(200);expect(await db.device.count()).toBe(0);
   expect((await call('POST','/api/setup/admin',{username:'another-admin',password:'admin-password-123',bootstrapToken:'test-bootstrap-token-with-more-than-32-characters'},'')).statusCode).toBe(403);
   const login=await call('POST','/api/auth/login',{username:'admin-test',password:'admin-password-123'},'');admin=sessionCookie(login);
-  const save=await call('PUT','/api/admin/providers/gemini',{key:'AQ-test-key-format-only',model:'configured-model',baseUrl:'https://generativelanguage.googleapis.com/v1beta',enabled:true,subjects:['*'],vision:true},admin);expect(save.statusCode).toBe(200);
+  const metadata=vi.spyOn(globalThis,'fetch').mockResolvedValue(new Response('{}'));
+  try {
+   const save=await call('PUT','/api/admin/providers/gemini',{key:'AQ-test-key-format-only',model:'configured-model',baseUrl:'https://generativelanguage.googleapis.com/v1beta',enabled:true,subjects:['*'],vision:true},admin);expect(save.statusCode).toBe(200);
+  } finally { metadata.mockRestore(); }
   const read=await call('GET','/api/admin/providers',undefined,admin);expect(read.body).not.toContain('AQ-test');expect(read.body).not.toContain('encryptedKey');
   const q={id:'q:math-001',subjectId:'math',topic:'测试',difficulty:1,kind:'number',stem:'一加一等于多少？',answer:'2',explanation:'1+1=2',source:'自行编写'};
   expect((await call('POST','/api/admin/questions/import',{items:[q]})).statusCode).toBe(403);
@@ -104,6 +107,32 @@ describe('用户名密码与真实学习数据集成',()=>{
   expect((await call('POST','/api/admin/questions/import',{items:[q]},admin)).json().imported).toBe(1);
   expect((await call('POST','/api/questions/q:math-001/attempts',{answer:'2'})).json().correct).toBe(true);
   expect(await db.administratorAuditLog.count({where:{action:'IMPORT_QUESTIONS'}})).toBe(1);
+ });
+ it('密钥验证失败保留旧值，成功原子替换且拒绝过期配置（协议回归）',async()=>{
+  const old=(await db.aIProviderConfig.findUniqueOrThrow({where:{id:'gemini'}}));
+  const payload={key:'AQ-new-format-test',model:old.model,baseUrl:old.baseUrl,enabled:old.enabled,subjects:['*'],vision:old.vision,timeoutMs:old.timeoutMs,expectedUpdatedAt:old.updatedAt.toISOString()};
+  const metadata=vi.spyOn(globalThis,'fetch').mockResolvedValue(new Response(JSON.stringify({error:{status:'PERMISSION_DENIED'}}),{status:403}));
+  try{
+   expect((await call('PUT','/api/admin/providers/gemini',payload,admin)).json().code).toBe('PROVIDER_FORBIDDEN');
+   expect((await db.aIProviderConfig.findUniqueOrThrow({where:{id:'gemini'}})).encryptedKey).toBe(old.encryptedKey);
+   metadata.mockImplementation(async()=>new Response('{}'));
+   const changed=await call('PUT','/api/admin/providers/gemini',payload,admin);expect(changed.statusCode).toBe(200);expect(changed.json().accessVerified).toBe(true);
+   const next=await db.aIProviderConfig.findUniqueOrThrow({where:{id:'gemini'}});expect(next.encryptedKey).not.toBe(old.encryptedKey);
+   expect((await call('PUT','/api/admin/providers/gemini',payload,admin)).statusCode).toBe(409);
+   expect((await call('GET','/api/admin/providers',undefined,admin)).body).not.toContain('AQ-new');
+  }finally{metadata.mockRestore();}
+ });
+ it('实时模型查询使用当前输入的新密钥，不写入正式配置（协议回归）',async()=>{
+  const old=await db.aIProviderConfig.findUniqueOrThrow({where:{id:'gemini'}});
+  const metadata=vi.spyOn(globalThis,'fetch').mockImplementation(async(_url,init)=>{
+   expect(new Headers(init?.headers).get('x-goog-api-key')).toBe('AQ-unsaved-candidate');
+   return new Response(JSON.stringify({models:[{name:'models/current-catalog-model'}]}));
+  });
+  try{
+   const r=await call('POST','/api/admin/providers/gemini/models',{key:'AQ-unsaved-candidate',baseUrl:old.baseUrl},admin);
+   expect(r.statusCode).toBe(200);expect(r.headers['cache-control']).toBe('no-store');expect(r.json().models).toEqual(['current-catalog-model']);
+   expect((await db.aIProviderConfig.findUniqueOrThrow({where:{id:'gemini'}})).encryptedKey).toBe(old.encryptedKey);
+  }finally{metadata.mockRestore();}
  });
  it('后台流式测试保留进度与认证错误并写入审计（协议回归）',async()=>{
   const upstream=vi.spyOn(globalThis,'fetch').mockResolvedValue(new Response(JSON.stringify({error:{code:403,message:'private-upstream-error',status:'PERMISSION_DENIED'}}),{status:403}));
